@@ -1,0 +1,81 @@
+name: Cats vs Dogs CI-CD
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cats-dogs-production
+  cancel-in-progress: false
+
+jobs:
+  build-test-publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Test application
+        run: sh test.sh
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            -t ${{ secrets.DOCKERHUB_USERNAME }}/cats-dogs:${{ github.sha }} .
+
+      - name: Test Docker container
+        run: |
+          docker run -d --name test-app \
+            -p 8080:80 \
+            ${{ secrets.DOCKERHUB_USERNAME }}/cats-dogs:${{ github.sha }}
+
+          curl --retry 10 --retry-connrefused \
+            --retry-delay 2 -fsS \
+            http://localhost:8080 | grep "Cats vs Dogs"
+
+      - name: Remove test container
+        if: always()
+        run: docker rm -f test-app || true
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push Docker image
+        run: |
+          docker push \
+            ${{ secrets.DOCKERHUB_USERNAME }}/cats-dogs:${{ github.sha }}
+
+  deploy:
+    needs: build-test-publish
+
+    runs-on: self-hosted
+
+    steps:
+      - name: Verify Kubernetes connection
+        run: kubectl get nodes
+
+      - name: Deploy updated image
+        run: |
+          kubectl set image deployment/cats-dogs \
+            cats-dogs=${{ secrets.DOCKERHUB_USERNAME }}/cats-dogs:${{ github.sha }}
+
+      - name: Verify rolling update
+        run: |
+          kubectl rollout status deployment/cats-dogs --timeout=180s
+
+          kubectl get deployments
+          kubectl get pods
+          kubectl get services
+
+      - name: Verify application accessibility
+        run: |
+          curl -fsS http://localhost:30080 | grep "Cats vs Dogs"
