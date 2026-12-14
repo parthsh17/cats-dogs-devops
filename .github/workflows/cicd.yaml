@@ -1,3 +1,34 @@
+name: Cats vs Dogs CI-CD
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cats-dogs-production
+  cancel-in-progress: false
+
+jobs:
+  build-test-publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Test application
+        run: sh test.sh
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            -t ${{ secrets.DOCKERHUB_USERNAME }}/cats-dogs:${{ github.sha }} .
+
       - name: Test Docker container
         run: |
           docker run -d --name test-app \
@@ -20,3 +51,65 @@
           grep "Cats vs Dogs" response.html
 
           echo "Docker container test passed successfully"
+
+      - name: Display container logs on failure
+        if: failure()
+        run: docker logs test-app || true
+
+      - name: Remove test container
+        if: always()
+        run: docker rm -f test-app || true
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push Docker image
+        run: |
+          docker push \
+            ${{ secrets.DOCKERHUB_USERNAME }}/cats-dogs:${{ github.sha }}
+
+  deploy:
+    needs: build-test-publish
+    runs-on: self-hosted
+
+    steps:
+      - name: Verify Kubernetes connection
+        run: kubectl get nodes
+
+      - name: Deploy updated image
+        run: |
+          kubectl set image deployment/cats-dogs \
+            cats-dogs=${{ secrets.DOCKERHUB_USERNAME }}/cats-dogs:${{ github.sha }}
+
+      - name: Verify rolling update
+        run: |
+          kubectl rollout status deployment/cats-dogs --timeout=180s
+
+          kubectl get deployments
+          kubectl get pods
+          kubectl get services
+
+      - name: Verify application accessibility
+        run: |
+          curl --retry 10 \
+            --retry-all-errors \
+            --retry-delay 3 \
+            --max-time 10 \
+            -fsS http://localhost:30080 \
+            -o /tmp/cats-dogs-response.html
+
+          grep "Cats vs Dogs" /tmp/cats-dogs-response.html
+
+          echo "Application deployed successfully"
+
+      - name: Verify deployed image version
+        run: |
+          kubectl get deployment cats-dogs \
+            -o jsonpath='{.spec.template.spec.containers[0].image}'
+
+          echo
+
+          kubectl rollout history deployment/cats-dogs
